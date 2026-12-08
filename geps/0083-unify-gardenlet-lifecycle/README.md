@@ -95,7 +95,10 @@ The admission restriction that currently rejects `Gardenlet` resources for manag
 
 The `bootstrap` and `mergeWithParent` fields of `ManagedSeed.spec.gardenlet` are **not** carried over.
 `bootstrap` is obsolete now that a virtual garden always exists and bootstrap tokens can be used uniformly (`gardener-operator` is THE deployment model for Gardener).
-`mergeWithParent` is effectively always `true` in practice. Dropping both keeps the `Gardenlet` API lean.
+`mergeWithParent` is dropped together with any implicit merging: the parent no longer merges its own `GardenletConfiguration` or deployment values into the child's during the initial deployment.
+`Gardenlet.spec.config` and `.spec.deployment` are the complete desired state, because the self-upgrade controller reconciles purely from them — values inherited from the parent only at initial deployment would be reverted by the first self-upgrade, and later changes to the parent would never reach the child.
+This matches how `gardener-operator` already deploys unmanaged seeds.
+Persisting the merged result into the `Gardenlet` resource instead would require the parent `gardenlet` to write another `Gardenlet`'s `.spec` — a new privilege that runs counter to this GEP's goal of narrowing `gardenlet` write access.
 
 > [!NOTE]
 > Whether a `Seed` is registered is determined by the presence of `seedTemplate`, **not** by whether the referenced `Shoot` is self-hosted: a `Gardenlet` with `seedTemplate` registers a `Seed` (it is a *seed* `gardenlet`); one without does not (it is a *shoot* `gardenlet`).
@@ -250,6 +253,7 @@ When active for a seed, the controller **adopts the existing `Seed`** (authored 
 **Phase 2 — migrate (per seed, human-driven).**
 For a **managed seed**: delete the `ManagedSeed` *without* triggering teardown — removing its finalizer makes the parent `gardenlet`'s controller skip the delete flow entirely (it already no-ops on a missing finalizer), leaving the child `gardenlet`, its `Seed`, and the `garden` namespace running untouched.
 Then create a `Gardenlet` with `shootRef` + `seedTemplate` and the opt-in annotation to adopt the running `gardenlet`; self-upgrade takes over.
+If the `ManagedSeed` relied on `mergeWithParent`, the `Gardenlet`'s `.spec.config` and `.spec.deployment` must carry the effective (merged) values, otherwise the first self-upgrade drops what was inherited from the parent (see §1).
 For an **unmanaged seed**: set the opt-in annotation and stop setting `seedConfig`.
 From the operator's view this is close to today's experience — child-`gardenlet` self-upgrades simply start working.
 
