@@ -6,7 +6,7 @@ This GEP proposes to extend the existing `Gardenlet` resource (`seedmanagement.g
 The `ManagedSeed{Set}` APIs are deprecated and eventually removed.
 
 In the same effort, `gardenlet`s stop registering their own `Seed` resource at startup.
-A central controller part of `gardener-controller-manager` takes over authorship of `Seed` based on the `seedTemplate` in the `Gardenlet` resource, and the `gardenlet`'s authorization is narrowed so it may no longer write `Seed.spec`.
+The `Seed` becomes a regular garden API resource authored directly by the landscape operator, and the `gardenlet`'s authorization is narrowed so it may no longer write `Seed.spec`.
 
 The two changes are complementary: the first unifies the lifecycle model; the second removes a class of privilege escalation in which a compromised `gardenlet` rewrites its own `Seed` spec.
 
@@ -45,20 +45,27 @@ A compromised `gardenlet` can therefore set an arbitrary `Seed.spec` — e.g. po
 This narrows *reference abuse* but does not remove the `gardenlet`'s write access to its own `Seed.spec`, and the allowlist itself needs ongoing maintenance.
 The structural fix is to take `Seed.spec` authorship away from the `gardenlet` entirely.
 
+### `Seed` cannot be edited directly
+
+Self-registration is also unintuitive for operators: editing a `Seed` directly does not stick, because the `gardenlet` reverts it to its `seedConfig` on the next restart.
+Every change has to go through the `gardenlet`'s component config instead — embedded in the `ManagedSeed`, the `Gardenlet` resource, or the Helm values.
+For example, relocating etcd backups ([gardener#16127](https://github.com/gardener/gardener/pull/16127)) requires the `confirmation.gardener.cloud/change-backup` annotation on the `Seed`; it must be set via `seedConfig`, as the `gardenlet` removes it from the `Seed` otherwise.
+The same PR notes that this `ManagedSeed` → `Seed` indirection makes validating such changes difficult.
+
 ### Goals
 
-- Make self-upgrade (and thus the `Gardenlet` resource) mandatory for unmanaged seeds too — it already is for self-hosted shoots — rather than the opt-in it is today. This makes the `Gardenlet` resource the single source of truth for a `gardenlet`'s deployment: the self-upgrade controller continuously reconciles the running deployment to match it, so lifecycle management flows through the resource rather than through ad-hoc, out-of-band `helm` operations. The single lifecycle API only works if the resource universally exists.
+- Make self-upgrade (and thus the `Gardenlet` resource) mandatory for unmanaged seeds too — it already is for self-hosted shoots — rather than the opt-in it is today. This makes the `Gardenlet` resource the single source of truth for a `gardenlet`'s deployment: the self-upgrade controller continuously reconciles the running deployment to match it, so lifecycle management flows through the resource rather than through ad-hoc, out-of-band `helm` operations.
 - Represent managed seeds via the `Gardenlet` resource with a new `shootRef` field.
 - Deprecate and eventually remove the `ManagedSeed` API (and the `ManagedSeedSet` API as well — already planned for removal, see [hackathon#52](https://github.com/gardener/hackathon/issues/52)).
-- Remove the `gardenlet`'s ability to author its own `Seed` desired state; forbid it from creating `Seed`s or changing `Seed.spec`, while keeping metadata and status writable.
-- Move authorship of the desired `SeedSpec` to a central, higher-trust controller.
-- Drop the seed template (`seedConfig`) from `GardenletConfiguration` — the `gardenlet`'s component config no longer carries a `Seed` template; the desired state lives in a dedicated `Gardenlet.spec.seedTemplate` field instead.
+- Remove the `gardenlet`'s ability to author its own `Seed` desired state; forbid it from creating `Seed`s or changing `Seed.spec`, while keeping its status and its own metadata writable.
+- Drop the seed template (`seedConfig`) from `GardenletConfiguration` — the landscape operator manages the `Seed` resource directly.
 - Unify the "initial deployment by a parent, self-upgrade thereafter" model across all seed kinds, including jittered self-upgrades.
 
 ### Non-Goals
 
 - Changing how the `gardenlet` reports `Seed.status` (health, capacity, conditions) — that stays in the `gardenlet`.
 - Changing the TLS bootstrapping mechanism.
+- Coordinating `Gardenlet` and `Seed` updates — `Gardenlet` and `Seed` stay separate, independently updated resources (see [Update order](#update-order)).
 
 ## Proposal
 
@@ -75,7 +82,6 @@ metadata:
 spec:
   shootRef:              # new, Shoot the gardenlet runs in; set for managed seeds AND self-hosted shoots
     name: my-shoot
-  seedTemplate: { ... }  # new, Seed metadata + spec (desired state, see §3) — top-level, owned centrally
   deployment: { ... }
   config:
     apiVersion: gardenlet.config.gardener.cloud/v1alpha1
@@ -85,86 +91,84 @@ spec:
 
 `shootRef` is the explicit link from a `Gardenlet` to the `Shoot` it runs in.
 It is a `LocalObjectReference`, so the referenced `Shoot` always lives in the `garden` namespace alongside the `Gardenlet` — as today, this GEP does not change it.
-It is set in two cases, replacing today's two implicit conventions:
+The three kinds are distinguished as follows:
 
-- **Managed seed** → `shootRef` set *and* a `Seed` is registered. The *parent* `gardenlet` (responsible for the shoot's seed) performs the **initial** deployment of the child `gardenlet` into the shoot cluster via the existing `gardenletdeployer` actuator, then stops — mirroring what `gardener-operator` already does for unmanaged seeds. Subsequent upgrades are self-upgrades. (Today: the separate `ManagedSeed` API.)
-- **Self-hosted shoot** → `shootRef` set and *no* `Seed` is registered (`seedTemplate` is `nil`). (Today: matched via a `self-hosted-shoot-` name prefix in `IsResponsibleForSelfHostedShoot`.) `shootRef`/`seedTemplate` now carry the semantics, so no code parses the name. The prefix is still required for shoot `gardenlet`s: seed `gardenlet`s rely on the resource name equalling the `Seed` name (~24 call sites), and promotion needs a seed *and* a shoot `Gardenlet` for the same `Shoot`, so the shoot one must use a different name. Validation enforces it — `self-hosted-shoot-<shoot-name>` when `seedTemplate` is `nil`, forbidden otherwise.
-- **Unmanaged seed** → `shootRef` absent; a `Seed` is registered. Unchanged.
+- **Unmanaged seed** → `shootRef` absent. Unchanged.
+- **Managed seed** → `shootRef` set; the resource is named after its `Seed`. The *parent* `gardenlet` (responsible for the shoot's seed) performs the **initial** deployment of the child `gardenlet` into the shoot cluster via the existing `gardenletdeployer` actuator, then stops — mirroring what `gardener-operator` already does for unmanaged seeds. Subsequent upgrades are self-upgrades. (Today: the separate `ManagedSeed` API.)
+- **Self-hosted shoot** → `shootRef` set; the resource is named `self-hosted-shoot-<shoot-name>` and no `Seed` belongs to it. The prefix is what distinguishes a *shoot* `gardenlet` from a *seed* `gardenlet` (as today); validation enforces that it matches `shootRef`.
+
+`shootRef` is immutable, and a `Shoot` is referenced by at most one seed `Gardenlet` (as `ManagedSeed` admission ensures today).
 
 The admission restriction that currently rejects `Gardenlet` resources for managed seeds is lifted for the `shootRef` case.
 
 The `bootstrap` and `mergeWithParent` fields of `ManagedSeed.spec.gardenlet` are **not** carried over.
 `bootstrap` is obsolete now that a virtual garden always exists and bootstrap tokens can be used uniformly (`gardener-operator` is THE deployment model for Gardener).
-`mergeWithParent` is dropped together with any implicit merging: the parent no longer merges its own `GardenletConfiguration` or deployment values into the child's during the initial deployment.
-`Gardenlet.spec.config` and `.spec.deployment` are the complete desired state, because the self-upgrade controller reconciles purely from them — values inherited from the parent only at initial deployment would be reverted by the first self-upgrade, and later changes to the parent would never reach the child.
+`mergeWithParent` is dropped together with any implicit merging: `Gardenlet.spec.config` and `.spec.deployment` are the complete desired state, because the self-upgrade controller reconciles purely from them — values inherited from the parent only at initial deployment would be reverted by the first self-upgrade.
 This matches how `gardener-operator` already deploys unmanaged seeds.
-Persisting the merged result into the `Gardenlet` resource instead would require the parent `gardenlet` to write another `Gardenlet`'s `.spec` — a new privilege that runs counter to this GEP's goal of narrowing `gardenlet` write access.
-
-> [!NOTE]
-> Whether a `Seed` is registered is determined by the presence of `seedTemplate`, **not** by whether the referenced `Shoot` is self-hosted: a `Gardenlet` with `seedTemplate` registers a `Seed` (it is a *seed* `gardenlet`); one without does not (it is a *shoot* `gardenlet`).
-> The distinction matters because a self-hosted shoot can itself be promoted to a seed — see below.
 
 > [!NOTE]
 > **Promoting a self-hosted shoot to a seed.**
-> The cluster's own shoot `gardenlet` keeps its `Gardenlet` resource (`self-hosted-shoot-<shoot-name>`) unchanged (no `seedTemplate`, no `Seed`).
-> Promotion adds a *second* `Gardenlet` resource — the seed `gardenlet`, named after its `Seed` — referencing the same `Shoot` and carrying a `seedTemplate`.
+> The cluster's own shoot `gardenlet` keeps its `Gardenlet` resource (`self-hosted-shoot-<shoot-name>`) unchanged.
+> Promotion adds a *second* `Gardenlet` resource — the seed `gardenlet`, named after its `Seed` — referencing the same `Shoot`, plus the `Seed` itself.
 > The shoot `gardenlet` performs the initial deployment of the seed `gardenlet`; afterwards the seed `gardenlet` self-upgrades. (Today this is done via a `ManagedSeed`.)
 
 ### 2. Mandatory self-upgrade, unified with jitter
 
 Self-upgrade becomes mandatory for unmanaged seeds as well — self-hosted shoots already have it — so that every `gardenlet` always has a `Gardenlet` resource.
 The opt-in `selfUpgrade` chart values and the `gardenlet-selfupgrade-config` `ConfigMap` indirection are removed; the resource is created unconditionally.
-This is a precondition for §3 — the central controller can only own `Seed.spec` from `seedTemplate` if the `Gardenlet` resource reliably exists.
 
 All `gardenlet`s converge on: *parent deploys once, `gardenlet` self-upgrades thereafter.*
-For unmanaged seeds the "parent" is `gardener-operator`; for managed seeds it is the `gardenlet` hosting the shoots control plane; for self-hosted shoots the "parent" is the `gardenadm connect` call.
+For unmanaged seeds the "parent" is `gardener-operator`; for managed seeds it is the `gardenlet` hosting the shoot's control plane; for self-hosted shoots it is the `gardenadm connect` call ([ref](https://github.com/gardener/enhancements/pull/86#discussion_r4869394407)); for a promoted self-hosted shoot it is the shoot `gardenlet`.
+For seed `gardenlet`s, the parent deploys until the child has taken over, i.e. until a `gardenlet` has reported `.status.gardener` in the `Seed`.
+Today, `gardener-operator` stops once the `Seed` exists, which no longer works since the operator may create the `Seed` first.
+To recover a `gardenlet` that broke its own self-upgrade, all parents honor `gardener.cloud/operation=force-redeploy`, as `gardener-operator` does today.
 
 One special case persists for unmanaged seeds, as today: if the seed cluster is not network-reachable from `gardener-operator`, the `gardenlet` Helm chart is deployed into the seed manually, once (by a person or by some external automation).
-From then on, the mandatory self-upgrade mechanism takes over — the `Gardenlet` resource is created and the `gardenlet`'s lifecycle is managed centrally from the garden cluster via that resource.
-The initial deployer differs (`gardener-operator` vs. a manual/out-of-band deployment); the steady state does not.
+From then on, the self-upgrade mechanism takes over.
 
 > [!IMPORTANT]
-> Besides deploying the `gardenlet` Helm chart into the seed cluster, this manual deployment must also create the `Gardenlet` resource in the garden cluster.
+> Besides deploying the `gardenlet` Helm chart into the seed cluster, this manual deployment must also create the `Gardenlet` (and `Seed`) resource in the garden cluster.
 > The `gardenlet` will no longer be able to self-create it via today's `gardenlet-selfupgrade-config` `ConfigMap` indirection.
 
-The self-upgrade controller re-applies the Helm chart idempotently each `SyncPeriod`.
-Today it has **no jitter** — only the `ManagedSeed` controller staggers work: the parent `gardenlet` delays each `ManagedSeed` reconciliation by a random offset within a configurable window (default `SyncJitterPeriod` `5m`), so that managed seed upgrades do *not* all hit `gardener-apiserver` at the same instant.
-In the new model, there is no parent doing this centrally; instead each `gardenlet` jitters its *own* self-upgrade — it independently draws a random delay within the configurable window before (re-)applying its chart.
-The staggering is thus decentralized across the fleet rather than orchestrated by a parent, but the net effect is the same as today: upgrades spread evenly over the window instead of thundering in together.
+Today, only the `ManagedSeed` controller staggers rollouts: the parent `gardenlet` delays periodic `ManagedSeed` reconciliations (and, with `jitterUpdates`, spec updates) by a random offset within a configurable window (default `SyncJitterPeriod` `5m`).
+In the new model each `gardenlet` jitters its *own* self-upgrade, so upgrades still spread over the window instead of hitting `gardener-apiserver` all at once — see [Jitter](#jitter).
 
-### 3. Central ownership of the `Seed` desired state
+### 3. `Seed` authored by the landscape operator
 
-A new controller in `gardener-controller-manager` watches `Gardenlet` resources and reconciles the corresponding `Seed` desired state from `Gardenlet.spec.seedTemplate`.
-The `gardenlet` no longer writes `Seed.spec` at startup (its startup step is reduced to the [update handshake](#the-update-handshake) below).
+The `gardenlet` no longer creates or writes its `Seed` at startup; it waits until its `Seed` exists.
+The `Seed` is created and updated by the landscape operator (a person, or deployment tooling such as Flux), like any other garden API resource.
+For managed seeds, admission defaults and validates the `Seed` from the `Shoot` referenced by its `Gardenlet` (as `ManagedSeed` admission does today), so the `Gardenlet` is created first.
 
-- The controller creates the `Seed` if absent and reconciles its desired state — `.spec` *and* the metadata (labels, annotations) carried in `seedTemplate` — when they change. It never touches `Seed.status`.
-- The `gardenlet` loses the ability to **create** `Seed`s and to modify `Seed.spec`; it may still update `Seed` metadata and `status` (it sets operational labels/annotations and finalizers at runtime). This is enforced structurally via a new `metadata` subresource — see [Restricting `gardenlet` to metadata and status](#restricting-gardenlet-to-metadata-and-status) — not by diffing spec on admission.
-- Correspondingly, no `gardenlet` (including parent `gardenlet`s) may write `Gardenlet.spec` — otherwise it could reintroduce the same escalation through `Gardenlet.spec.seedTemplate`. `.spec` is authored by the landscape operator; `gardener-operator`, the parent `gardenlet`, and the central controller only read it.
-- The seed template (`seedConfig`) is removed from `GardenletConfiguration`. The `gardenlet` no longer carries a `Seed` template in its own config; where it reads `SeedConfig.Spec` today (runtime decisions), it reads the live `Seed` object it already watches. Its seed identity (today `SeedConfig.Name`, used ~24×) is the `Gardenlet` resource name, which already equals the `Seed` name (§1).
+- The `gardenlet` loses the ability to **create** `Seed`s and to modify `Seed.spec`; it may still update `status` and the metadata it owns (its finalizers and operational annotations). This is enforced structurally via a new `metadata` subresource — see [Restricting `gardenlet` to metadata and status](#restricting-gardenlet-to-metadata-and-status) — not by diffing spec on admission.
+- No `gardenlet` (including parent `gardenlet`s) may write `Gardenlet.spec` — otherwise it could change its own deployment or config. It only writes `Gardenlet.status` and, via a `gardenlets/metadata` subresource, operation annotations (e.g. removing `renew-kubeconfig`, or `force-redeploy` as a parent).
+- `seedConfig` is removed from `GardenletConfiguration`. Where the `gardenlet` reads `SeedConfig.Spec` today, it reads the live `Seed` object it already watches. Its seed identity (today `SeedConfig.Name`, used ~24×) moves to a plain `seedName` field, which must equal the `Gardenlet` name (§1).
+  The `gardenlet` needs it before it can talk to the garden (TLS bootstrapping requests a client certificate for `gardener.cloud:system:seed:<name>`), so it cannot be looked up there.
+  It is set from the `Gardenlet` name when the chart is rendered; a manual Helm deployment sets it in the values.
+  Shoot `gardenlet`s of self-hosted shoots need no such field: as today, they read their `Shoot` from the `shoot-info` `ConfigMap` in `kube-system` and derive their `Gardenlet` name (`self-hosted-shoot-<shoot-name>`).
 - With self-registration gone, the `AllowlistSeedReferences` mitigation becomes unnecessary and can be retired.
 
-Because self-upgrades are jittered (§2), an old `gardenlet` can keep running for a while after a new `seedTemplate` is committed.
-To prevent it from reconciling a spec written for a newer deployment (version or config), spec application is gated by an **update handshake** between the gardenlet and the controller — see [Design Details](#design-details).
-
-> [!IMPORTANT]
-> There is **no precedent** for a central controller authoring the `Seed` desired state — today every path (operator-deployed, self-upgrade, `ManagedSeed`) ends with the `gardenlet` self-registering its own `Seed`.
-> This is the genuinely new architectural concern in this GEP.
+`Gardenlet` and `Seed` are updated independently; there is no coordination between them.
+Ordering dependent changes is the operator's responsibility — see [Update order](#update-order).
 
 ### 4. Deletion
 
 Today, teardown is orchestrated differently per kind: for managed seeds the parent `gardenlet` deletes the `Seed`, waits for the child `gardenlet` to clean it up, then removes the child `gardenlet` and the `garden` namespace from the shoot; for unmanaged seeds it is a manual operator task (delete `Seed`, then the `gardenlet` deployment).
-Since the new model has the parent step back after the initial deployment (§2), no parent is watching at steady state to drive teardown — so deletion is unified into a single **self-deletion** flow that works for both kinds.
+Since the parent steps back after the initial deployment (§2), deletion is unified into a single **self-deletion** flow.
 
 Deleting the `Seed` is the trigger (as today).
-The in-cluster `gardenlet` drains and cleans up the `Seed` exactly as it does today, and then — this is the new part — deletes the `garden` namespace in its hosting cluster, which takes **its own** deployment with it.
+The in-cluster `gardenlet` drains and cleans up the `Seed` exactly as it does today, and then — this is the new part — removes **its own** resources (e.g. its Helm release) from its hosting cluster.
+This happens after it removed the `Seed` finalizer and only needs access to the hosting cluster, as it may lose its garden access once the `Seed` is gone.
+It deletes the `garden` namespace only if its deployer created it (marked with a label), e.g. for managed seeds — on a garden runtime cluster, `garden` also hosts `gardener-operator` and the virtual garden control plane.
 This is the tail of today's `gardenletdeployer.Actuator.Delete` (`deleteGardenlet` + `deleteGardenNamespace`), relocated from the parent to the `gardenlet` itself.
-The `Gardenlet` resource needs no explicit cleanup: it carries a controlling owner reference to its `Seed` ([gardener#16441](https://github.com/gardener/gardener/pull/16441)), so it is garbage-collected automatically once the `Seed` is gone.
 
-This also removes the garden-reachability constraint that the parent/operator-driven variant would have: the `gardenlet` reaps itself from *inside* its hosting cluster, so the non-network-reachable unmanaged seed (§2) needs no special teardown path.
+The `Gardenlet` resource needs no finalizer: it carries a controlling owner reference to its `Seed` (or `Shoot`, for self-hosted shoots) ([gardener#16441](https://github.com/gardener/gardener/pull/16441)).
+With the default background propagation, garbage collection only removes it once the owner is *gone*, so it remains editable while the `Seed` deletion is in progress — e.g. to fix a `gardenlet` misconfiguration that blocks it.
+
+Since the `gardenlet` reaps itself from *inside* its hosting cluster, the non-network-reachable unmanaged seed (§2) needs no special teardown path.
 
 > [!IMPORTANT]
 > Self-deletion is the classic "who turns out the last light" problem: the `gardenlet` is deleting the very deployment it runs in.
-> The deletion must be issued such that it completes without a surviving watcher to confirm it — e.g. the `garden` namespace first (cascading to the deployment), the `gardenlet`'s cluster-scoped RBAC last, within the pod's termination grace period. The exact ordering is settled during design.
+> The deletion must be issued such that it completes without a surviving watcher to confirm it — e.g. its `Deployment` first, the `gardenlet`'s cluster-scoped RBAC last, within the pod's termination grace period. The exact ordering is settled during implementation.
 
 ## Design Details
 
@@ -178,104 +182,114 @@ type GardenletSpec struct {
     KubeconfigSecretRef *corev1.LocalObjectReference
 
     // ShootRef references the Shoot the gardenlet runs in. It is set for managed
-    // seeds and for self-hosted shoots, replacing the former name-prefix convention.
+    // seeds and for self-hosted shoots.
     // +optional
     ShootRef *corev1.LocalObjectReference
-
-    // SeedTemplate is the desired Seed metadata and spec, owned by the central
-    // controller. Moved here from GardenletConfiguration.seedConfig.
-    // +optional
-    SeedTemplate *gardencorev1beta1.SeedTemplate
 }
 ```
 
-`SeedConfig` is removed from `GardenletConfiguration`.
+`SeedConfig` is replaced by `SeedName string` in `GardenletConfiguration` (see §3).
 The `bootstrap` and `mergeWithParent` fields of `ManagedSeed.spec.gardenlet` are not ported (see §1).
-
-### `Seed` desired-state controller
-
-- **Watches:** `Gardenlet`.
-- **Writes:** the `Seed` desired state — `.spec` and the metadata — from `Gardenlet.spec.seedTemplate` (the core `SeedTemplate`, i.e. metadata + spec). Never `Seed.status`.
-- **Placement:** `gardener-controller-manager` is the natural host. `Seed` is a garden-API resource whose *ongoing* reconciliation already lives there — the existing `seed` controller handles its secrets, references, and lifecycle, and both `Gardenlet` and `Seed` are garden-cluster resources it reconciles directly. Owning the `Seed` desired state is the same kind of work. `gardener-operator`, by contrast, manages the *garden cluster itself* (the `Garden` resource and its control plane) and touches `gardenlet`s only for the **initial** deployment — it deliberately steps back afterwards. Making it the continuous, per-seed `Seed.spec` owner would pull it into steady-state reconciliation outside its scope and split `Seed` ownership across two components. The deciding factor is the *role* each component plays — not where it runs — and owning the `Seed` desired state sits squarely in `gardener-controller-manager`'s.
 
 ### Restricting `gardenlet` to metadata and status
 
-Once the central controller owns `Seed.spec`, the `gardenlet` must be prevented from writing it.
+The `gardenlet` must be prevented from writing `Seed.spec`.
 The first attempt at a general spec-immutability guard — [PR #15764](https://github.com/gardener/gardener/pull/15764), which rejected `.spec` modifications on UPDATE in the `seed-restriction` and `shoot-restriction` admission handlers — had to be reverted for `Shoot`s ([PR #15974](https://github.com/gardener/gardener/pull/15974)): mutating webhooks and API defaulting change `.spec` fields *before* the object reaches the handler, so the deep-equal comparison produced false positives and broke reconciliations ([issue #15992](https://github.com/gardener/gardener/issues/15992)).
-Detecting illegitimate spec writes after the fact is fragile.
 
-Instead, we make the restriction **structural** by introducing a new `metadata` subresource (e.g. `seeds/metadata`, `shoots/metadata`), analogous to the existing `status` subresource.
-Carving write access to parts of an object into subresources is a well-established Kubernetes pattern — besides `status`, core Kubernetes exposes `scale` (on `Deployment`/`StatefulSet`), `finalize` (on `Namespace`), and `approval` (on `CertificateSigningRequest`), each scoped to a specific slice of the object. A `metadata` subresource is a natural addition to that family, not an esoteric construct.
-Just as `status` can only write `.status`, the `metadata` subresource can only write object metadata — the entire `metav1.ObjectMeta` (labels, annotations, finalizers, `ownerReferences`, and any field added to it in the future), never `.spec`.
-The `gardenlet` is switched to perform all its metadata mutations through this subresource for every resource it reconciles, and the `Seed`/`Shoot` authorizers grant it only the `status` and `metadata` subresources — never `update`/`patch`/`create` on the resource itself.
+Instead, we make the restriction **structural** by introducing a new `metadata` subresource (e.g. `seeds/metadata`, `shoots/metadata`, `gardenlets/metadata`), analogous to the existing `status` subresource.
+Carving write access to parts of an object into subresources is a well-established Kubernetes pattern — besides `status`, core Kubernetes exposes `scale` (on `Deployment`/`StatefulSet`), `finalize` (on `Namespace`), and `approval` (on `CertificateSigningRequest`).
+The `metadata` subresource can only write `metav1.ObjectMeta` (labels, annotations, finalizers, `ownerReferences`, …), never `.spec`.
+The `gardenlet` performs all its metadata mutations through it, and the `Seed`/`Shoot`/`Gardenlet` authorizers grant it only the `status` and `metadata` subresources — never `create`/`update`/`patch` on the resource itself.
 With no permission to write the main resource, the `gardenlet` *cannot* change `.spec` at all — there is nothing to diff and no false positives.
 
-This generalizes beyond `Seed`: it is the mechanism tracked by [issue #15992](https://github.com/gardener/gardener/issues/15992) to re-establish spec-immutability for `gardenlet`-initiated `Shoot` updates as well, and it is a prerequisite for this GEP's security goal.
+`Seed` labels are scheduling-relevant as well (e.g. `seedSelector`s, `ControllerRegistration` policies), so the `seed-restriction` admission plugin further limits `metadata` writes to the keys the `gardenlet` owns: known finalizers and operational annotations such as `gardener.cloud/operation`.
+The `seed.gardener.cloud/self-hosted-shoot-cluster` label, set by `registerSeed` today, is set by the seed admission plugin instead, when a self-hosted `Shoot` of the same name exists in `garden`.
 
-### The update handshake
+This also re-establishes spec-immutability for `gardenlet`-initiated `Shoot` updates ([issue #15992](https://github.com/gardener/gardener/issues/15992)).
 
-Today, the `gardenlet` writes its own `Seed.spec` and then reconciles it, so it always reconciles a spec compatible with its own code.
-Moving spec ownership to the central controller breaks that coupling: an operator may bump `Gardenlet.spec` (chart/image *and* `config`) together with a `seedTemplate` field, the controller would apply the new spec immediately, but the old `gardenlet` keeps running until its (jittered, possibly hours-long) self-upgrade — and would reconcile a spec written for its successor.
-Invariant to preserve: **a `gardenlet` only ever reconciles a `Seed.spec` applied for its own running deployment — version *and* config.**
-`config` matters as much as the image: e.g. adding an `exposureClassHandler` to `.spec.config` and a matching label to `seedTemplate` — the label must only land once the `gardenlet` runs the config that knows the handler, which requires a restart.
+### Update order
 
-Because both chart/image and `config` live under `.spec`, any such change bumps `Gardenlet.metadata.generation`.
-So the handshake is the standard `observedGeneration` pattern, no `Seed` annotations:
+Today, the `gardenlet` writes its own `Seed.spec` before it reconciles, so a new version always runs against the spec shipped with it.
+This coupling goes away: without coordination, a `gardenlet` may reconcile a `Seed.spec` written for an older or newer version.
 
-- A running `gardenlet` pod is pinned to the image and `config` it was rolled out with: the image is fixed in its pod template, and the `config` is mounted from an immutable, content-hashed `ConfigMap` referenced by that same pod template. A restart re-runs the *same* pod template, so it re-mounts the *same* `config` and re-pulls the *same* image — the running deployment is stable across restarts, independent of any newer `Gardenlet.spec`.
-- A running `gardenlet` cannot know from which `Gardenlet.metadata.generation` its pod was rendered, so the self-upgrade reconciler stamps it in: when rendering the chart from the `Gardenlet` at `metadata.generation` `N`, it injects `N` into the pod template (e.g. as an environment variable), alongside the image and `config`. The pod template rolls out atomically, so the new `gardenlet` pod reads `N` at startup and reports it as `Gardenlet.status.observedGeneration` — regardless of whether the image, the `config`, or both changed.
-- The controller applies `seedTemplate` to `Seed.spec` only when `status.observedGeneration == metadata.generation`; otherwise it holds the change until the `gardenlet` has self-upgraded, restarted, and caught up.
+- **New `gardenlet`, old `Seed.spec`** is safe: new `Seed` API fields are optional, and the `gardenlet` must handle them being unset.
+- **Old `gardenlet`, new `Seed.spec`** is the operator's responsibility. Before applying `Seed.spec` changes that depend on a new version or config, the operator must wait for the `Gardenlet` rollout to complete (see below). Independent changes may be applied together.
 
-> [!IMPORTANT]
-> This changes today's semantics. The self-upgrade reconciler currently sets `observedGeneration = metadata.generation` at the *start* of each reconcile, i.e. on mere observation, before the chart is (re-)applied. A running `gardenlet` would then advance `observedGeneration` to a spec it has not yet restarted onto, and the gate would be a no-op. Instead, `observedGeneration` must reflect the generation stamped into the running pod template, so it only advances once the new pod is actually running — and, crucially, it does *not* advance if a new `ReplicaSet` is created but its rollout is stuck (e.g. an unschedulable or crash-looping pod), because the old pod keeps running the old generation even across restarts.
+This is the usual practice elsewhere in Gardener, e.g. rolling out a `Garden` before using new `Project` fields, and is documented accordingly.
+Tooling such as Flux can express it via dependencies between resources.
 
-This covers config and chart/image uniformly and keeps the state on `Gardenlet.status`, which the `gardenlet` already owns.
-It is idempotent: `observedGeneration` is a function of the running deployment, so crashes, repeated reconciles, and rapid successive updates all converge once a pod stamped with the current generation is actually running.
-It is deliberately conservative: a `seedTemplate`-only edit also bumps `metadata.generation`, so it too waits for the next (jittered) self-upgrade restart rather than applying at once — acceptable, as such edits are rare and not latency-critical, and it avoids tracking per-field applied state.
+`Gardenlet.status` follows the [`kstatus`](https://github.com/kubernetes-sigs/cli-utils/blob/master/pkg/kstatus/README.md) conventions, replacing today's `GardenletReconciled` condition.
+Each state is readable from the condition status alone, so tooling such as Flux can wait for a rollout without custom health checks.
+The self-upgrade controller maintains it:
+
+| State | `Reconciling` | `Stalled` | `Ready` |
+| --- | --- | --- | --- |
+| Rollout of generation `N` in progress (chart applied) | `True` | `False` | `False` |
+| Rollout complete (no pods of an older `ReplicaSet` left, `gardenlet` `Deployment` available) | `False` | `False` | `True` |
+| Rollout failed (persistent chart apply error, or the `gardenlet` `Deployment` exceeded its progress deadline) | `False` | `True` | `False` |
+
+When the rollout of `N` starts, `observedGeneration` is set to `N` in the same status update as the conditions, so a stale `Ready=True` never pairs with a new generation.
+A rollout is complete when `observedGeneration` equals `metadata.generation` and `Ready` is `True`.
+Transient errors are retried and keep `Reconciling=True`.
+
+If the pod template changes, the old pod starts the rollout and is replaced; the new pod re-applies the chart (a no-op) and reports completion.
+A stuck rollout (e.g. a crash-looping new pod) never completes.
+
+> [!NOTE]
+> **Accepted edge case.** If an operator applies a dependent `Seed.spec` change too early, an old `gardenlet` reconciles it.
+> Usually it just ignores the unknown field, but it may misbehave — e.g. a feature is fixed in a hotfix release, and the operator enables it in the `Seed` while rolling out the hotfix, so the old, buggy version acts on it.
+> Operators are recommended to wait for the `Gardenlet` rollout to complete (`Ready=True`) before applying a new `Seed.spec`.
 
 ### Jitter
 
-Each `gardenlet` jitters its own self-upgrade: on every sync it computes a random delay within a configurable window before (re-)applying its chart.
-This replaces today's parent-driven staggering with a decentralized equivalent — no central component coordinates the fleet, yet upgrades still spread evenly over the window.
-Newly created resources reconcile immediately (no jitter on first deployment), and spec-driven changes are not delayed; only the periodic self-upgrade re-applies are jittered.
+Each `gardenlet` jitters its own self-upgrade: when `Gardenlet.spec` changes (`observedGeneration` < `metadata.generation`), it waits a random delay within a configurable window before applying its chart, so a version bump across the fleet spreads over the window.
+Periodic re-applies of an unchanged spec are not jittered: they do not roll anything out. (Today, they are jittered only because changes to the parent's config reach child `gardenlet`s via `mergeWithParent` on resync, which is dropped, see §1.)
+Newly created `Gardenlet`s reconcile immediately, and the `gardener.cloud/operation=reconcile` annotation skips the jitter for an urgent rollout.
+Since operators wait for the rollout to complete before updating dependent `Seed.spec` fields (see [Update order](#update-order)), jitter only delays such changes, it does not break them.
 
 ### Migration
 
 Nothing is auto-created or auto-converted: hands-off conversion across the many deployment setups is where the traps hide.
-Instead, migration is a conscious, per-seed operator task, gated by a feature-gate annotation on each `Gardenlet` (e.g. `alpha.featuregates.shoot.gardener.cloud/seed-ownership`) that opts that one seed into central ownership.
-Per-`Gardenlet` granularity lets an operator migrate and observe one seed at a time rather than flipping a whole landscape at once.
+Instead, migration is a conscious, per-seed operator task.
 
-**Phase 1 — deprecate and introduce (opt-in).**
+**Phase 1 — deprecate and introduce.**
 Deprecate the `ManagedSeed{Set}` API and `seedConfig` in `GardenletConfiguration`.
-Add the central `Seed`-ownership controller to `gardener-controller-manager`, active only for `Gardenlet`s carrying the opt-in annotation.
-When active for a seed, the controller **adopts the existing `Seed`** (authored by the running `gardenlet`) rather than creating one, and the `gardenlet` stops honoring `seedConfig` — the two switch together, so the two never both author `Seed.spec`.
+Allow `Gardenlet` resources with `shootRef`, introduce `seedName`, and make `seedConfig` optional: a `gardenlet` with `seedName` instead of `seedConfig` does not register its `Seed` but waits for the existing one.
 
 **Phase 2 — migrate (per seed, human-driven).**
-For a **managed seed**: delete the `ManagedSeed` *without* triggering teardown — removing its finalizer makes the parent `gardenlet`'s controller skip the delete flow entirely (it already no-ops on a missing finalizer), leaving the child `gardenlet`, its `Seed`, and the `garden` namespace running untouched.
-Then create a `Gardenlet` with `shootRef` + `seedTemplate` and the opt-in annotation to adopt the running `gardenlet`; self-upgrade takes over.
-If the `ManagedSeed` relied on `mergeWithParent`, the `Gardenlet`'s `.spec.config` and `.spec.deployment` must carry the effective (merged) values, otherwise the first self-upgrade drops what was inherited from the parent (see §1).
-For an **unmanaged seed**: set the opt-in annotation and stop setting `seedConfig`.
-From the operator's view this is close to today's experience — child-`gardenlet` self-upgrades simply start working.
+For a **managed seed**: delete the `ManagedSeed` *without* triggering teardown — an orphaning annotation makes the parent `gardenlet`'s controller skip the delete flow, leaving the child `gardenlet`, its `Seed`, and the `garden` namespace running untouched.
+Then create a `Gardenlet` with `shootRef` and without `seedConfig` to adopt the running `gardenlet`; self-upgrade takes over.
+The parent does not deploy again, since the `Seed` already has `.status.gardener`.
+If the `ManagedSeed` relied on `mergeWithParent`, the `Gardenlet`'s `.spec.config` and `.spec.deployment` must carry the effective (merged) values (see §1).
+For an **unmanaged seed**: create the `Gardenlet` resource if it does not exist yet (self-upgrade was not enabled, see §2), and drop `seedConfig`.
+In both cases, the operator takes over the existing `Seed` resource as is.
 
 **Phase 3 — remove.**
-After some releases, maybe 3-6: remove the `ManagedSeed{Set}` API, make central ownership the default (drop the opt-in annotation), and remove `seedConfig` from the API together with the `gardenlet`'s self-registration/startup `registerSeed` logic.
+After some releases, maybe 3-6: remove the `ManagedSeed{Set}` API, the `selfUpgrade` chart values, and `seedConfig` together with the `gardenlet`'s `registerSeed` logic.
+Only then is the security goal enforced: the `gardenlet` is restricted to the `metadata` and `status` subresources of `Seed`s and may no longer write `Gardenlet.spec`.
+
+Self-deletion (§4) is independent of these phases and can be implemented right away.
 
 ## Drawbacks
 
 - Migrating off `ManagedSeed` is a sizable, multi-release effort (see [Caveats](#notesconstraintscaveats) for the surface).
-- The update handshake changes the semantics of the existing `Gardenlet.status.observedGeneration` field — it must reflect the generation the running pod was rolled out with, not the generation last observed by the reconciler (see [the update handshake](#the-update-handshake)).
+- Operators must order dependent `Gardenlet` and `Seed` updates themselves (see [Update order](#update-order)), whereas today the `gardenlet` applies both together.
+- No parent reconciles continuously: a `gardenlet` that breaks its own self-upgrade needs a manual `force-redeploy` (see §2).
+- The `GardenletReconciled` condition is replaced by the `kstatus` conditions `Reconciling`, `Stalled`, and `Ready` (see [Update order](#update-order)).
 
 ## Notes/Constraints/Caveats
 
-- **`ManagedSeed` machinery is large.** Full removal touches three admission plugins, validation, registry/strategy, defaulting, and the `managedseed` controller. The shared `gardenletdeployer` actuator is reused by the `Gardenlet` path, so it stays.
-- **`gardenlet` runtime reads of the seed template.** With `seedConfig` gone from `GardenletConfiguration`, the `gardenlet` takes its seed identity (today `SeedConfig.Name`) from the `Gardenlet` resource name, and reads runtime spec details from the live `Seed` object rather than its own config. The initial-bootstrap flow is reworked so the `gardenlet` no longer authors the `Seed`.
+- **`ManagedSeed` machinery is large.** Full removal touches three admission plugins, validation, registry/strategy, defaulting, and the `managedseed` controller. The shared `gardenletdeployer` actuator is reused by the `Gardenlet` path, so it stays. Behavior that looks up `ManagedSeed`s today switches to `Gardenlet`s with `shootRef` — e.g. re-bootstrapping a `gardenlet` whose client certificate expired.
+- **`gardenlet` runtime reads of the seed template.** With `seedConfig` gone, the `gardenlet` takes its seed identity from `seedName` and reads runtime spec details from the live `Seed` object rather than its own config.
+- **`Seed.spec` changes while the `gardenlet` runs.** Today, `Seed.spec` only changes when the `gardenlet` restarts with a new `seedConfig`. Now the operator can change it at any time, so the `gardenlet` must not capture `Seed.spec` once at startup. Almost all controllers already watch the `Seed` and read it on every reconcile. The exception is the `NetworkPolicy` controller, which is initialized with `seedConfig.spec.networks`: most of these fields are immutable, but `.blockCIDRs` is not, so the controller must read it from the live `Seed`. The startup check of the seed networks against the cluster only reads immutable fields and can keep running once at startup.
 
 ## Risks and Mitigations
 
-- **Central controller as a new failure domain.** It gates `Seed` creation and every `seedTemplate` rollout — an unavailable controller stalls them. The `gardenlet` itself does *not* block: it runs its last-known-good `Seed.spec` and reports `observedGeneration`; only the propagation of a *new* `seedTemplate` waits. Mitigate by keeping the controller's logic minimal (spec copy from `seedTemplate`) and idempotent, and surfacing failures on the `Gardenlet` status.
-- **Migration races** between the converter, the parent `gardenlet`, and the new `Seed` desired-state owner. Mitigate with a phased, feature-gated rollout, converting resources before disabling the `gardenlet`'s self-registration of `Seed.spec`.
+- **`Seed.spec` changes applied before the `gardenlet` rollout.** Mitigated by documenting the update order; the remaining edge case is accepted (see [Update order](#update-order)).
+- **Migration races** between the parent `gardenlet` and the adopting `Gardenlet`. Mitigated by the per-seed, human-driven migration and the orphaning annotation on the `ManagedSeed`.
 
 ## Alternatives
 
 - **Keep `ManagedSeed`, fix only the security issue.** Retaining `AllowlistSeedReferences` mitigates reference abuse but leaves two lifecycle models, ongoing allowlist maintenance, and the `gardenlet`'s write access to `Seed.spec` intact.
-- **`gardener-operator` as the `Seed.spec` owner** instead of `gardener-controller-manager`. Viable (operator already owns the initial `Gardenlet` deployment), but it manages the garden cluster itself and intentionally only bootstraps `gardenlet`s; continuous per-seed `Seed.spec` reconciliation belongs with `gardener-controller-manager`, where `Seed` lifecycle already lives.
+- **`seedTemplate` in `Gardenlet` with a central controller owning `Seed.spec`.** A controller in `gardener-controller-manager` copies the template into the `Seed`, gated by an update handshake so a `gardenlet` only ever reconciles the spec of its own version and config. Rejected in the TSC meeting: it mixes two concerns in one resource and needs a handshake that cannot cover all edge cases (e.g. crash-looping rollouts), to protect against problems that are largely theoretical.
+- **`ManagedSeed` as an orchestrating resource** reconciled by `gardener-controller-manager`, creating a `Gardenlet` and updating the `Seed` only after the `Gardenlet` has rolled out. Gives clear single-purpose resources, but the orchestration is unnecessary once updates are not coordinated, and a new `gardenlet` may still run against the old `Seed.spec`.
