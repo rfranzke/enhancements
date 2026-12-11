@@ -2,7 +2,7 @@
 
 ## Summary
 
-This GEP proposes to extend the existing `Gardenlet` resource (`seedmanagement.gardener.cloud`) with a `shootRef` field so it can also represent managed seeds, making it the single API for deploying and upgrading all `gardenlet`s.
+This GEP proposes to extend the existing `Gardenlet` resource (`seedmanagement.gardener.cloud`) with a `shootRef` field so it can also be used to bootstrap managed seeds, making it the single API for deploying and upgrading all `gardenlet`s.
 The `ManagedSeed{Set}` APIs are deprecated and eventually removed.
 
 In the same effort, `gardenlet`s stop registering their own `Seed` resource at startup.
@@ -55,10 +55,10 @@ The same PR notes that this `ManagedSeed` → `Seed` indirection makes validatin
 ### Goals
 
 - Make self-upgrade (and thus the `Gardenlet` resource) mandatory for unmanaged seeds too — it already is for self-hosted shoots — rather than the opt-in it is today. This makes the `Gardenlet` resource the single source of truth for a `gardenlet`'s deployment: the self-upgrade controller continuously reconciles the running deployment to match it, so lifecycle management flows through the resource rather than through ad-hoc, out-of-band `helm` operations.
-- Represent managed seeds via the `Gardenlet` resource with a new `shootRef` field.
+- Bootstrap managed seeds via the `Gardenlet` resource with a new `shootRef` field.
 - Deprecate and eventually remove the `ManagedSeed` API (and the `ManagedSeedSet` API as well — already planned for removal, see [hackathon#52](https://github.com/gardener/hackathon/issues/52)).
 - Remove the `gardenlet`'s ability to author its own `Seed` desired state; forbid it from creating `Seed`s or changing `Seed.spec`, while keeping its status and its own metadata writable.
-- Drop the seed template (`seedConfig`) from `GardenletConfiguration` — the landscape operator manages the `Seed` resource directly.
+- Drop `seedConfig` from `GardenletConfiguration` — the landscape operator manages the `Seed` resource directly.
 - Unify the "initial deployment by a parent, self-upgrade thereafter" model across all seed kinds, including jittered self-upgrades.
 
 ### Non-Goals
@@ -166,6 +166,9 @@ With the default background propagation, garbage collection only removes it once
 
 Since the `gardenlet` reaps itself from *inside* its hosting cluster, the non-network-reachable unmanaged seed (§2) needs no special teardown path.
 
+Before its `Seed` exists, a `gardenlet` cannot be triggered to delete itself.
+In this case, the operator deletes the `Gardenlet` and uninstalls the `gardenlet` from its hosting cluster manually (for managed seeds, deleting the `Shoot` removes it as well).
+
 > [!IMPORTANT]
 > Self-deletion is the classic "who turns out the last light" problem: the `gardenlet` is deleting the very deployment it runs in.
 > The deletion must be issued such that it completes without a surviving watcher to confirm it — e.g. its `Deployment` first, the `gardenlet`'s cluster-scoped RBAC last, within the pod's termination grace period. The exact ordering is settled during implementation.
@@ -217,6 +220,11 @@ This coupling goes away: without coordination, a `gardenlet` may reconcile a `Se
 
 This is the usual practice elsewhere in Gardener, e.g. rolling out a `Garden` before using new `Project` fields, and is documented accordingly.
 Tooling such as Flux can express it via dependencies between resources.
+
+Similarly, parent and child `gardenlet`s are upgraded independently.
+Today, a managed seed's `gardenlet` follows its parent, as it is deployed from the parent's chart and image by default.
+Now, a child may be upgraded before its parent.
+We do not expect issues from this: `gardenlet`s only interact via the garden API, whose compatibility is covered by the [version skew policy](https://github.com/gardener/gardener/blob/master/docs/deployment/version_skew_policy.md) relative to `gardener-apiserver`.
 
 `Gardenlet.status` follows the [`kstatus`](https://github.com/kubernetes-sigs/cli-utils/blob/master/pkg/kstatus/README.md) conventions, replacing today's `GardenletReconciled` condition.
 Each state is readable from the condition status alone, so tooling such as Flux can wait for a rollout without custom health checks.
@@ -280,7 +288,7 @@ Self-deletion (§4) is independent of these phases and can be implemented right 
 ## Notes/Constraints/Caveats
 
 - **`ManagedSeed` machinery is large.** Full removal touches three admission plugins, validation, registry/strategy, defaulting, and the `managedseed` controller. The shared `gardenletdeployer` actuator is reused by the `Gardenlet` path, so it stays. Behavior that looks up `ManagedSeed`s today switches to `Gardenlet`s with `shootRef` — e.g. re-bootstrapping a `gardenlet` whose client certificate expired.
-- **`gardenlet` runtime reads of the seed template.** With `seedConfig` gone, the `gardenlet` takes its seed identity from `seedName` and reads runtime spec details from the live `Seed` object rather than its own config.
+- **`gardenlet` runtime reads of `seedConfig`.** With `seedConfig` gone, the `gardenlet` takes its seed identity from `seedName` and reads runtime spec details from the live `Seed` object rather than its own config.
 - **`Seed.spec` changes while the `gardenlet` runs.** Today, `Seed.spec` only changes when the `gardenlet` restarts with a new `seedConfig`. Now the operator can change it at any time, so the `gardenlet` must not capture `Seed.spec` once at startup. Almost all controllers already watch the `Seed` and read it on every reconcile. The exception is the `NetworkPolicy` controller, which is initialized with `seedConfig.spec.networks`: most of these fields are immutable, but `.blockCIDRs` is not, so the controller must read it from the live `Seed`. The startup check of the seed networks against the cluster only reads immutable fields and can keep running once at startup.
 
 ## Risks and Mitigations
